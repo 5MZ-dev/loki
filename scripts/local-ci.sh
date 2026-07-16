@@ -495,6 +495,7 @@ run_check "tests/test-state-baseline-lifecycle.sh (run 2+ baseline freshness)" "
 run_check "tests/test-reuse-done-recognition.sh (no-PRD reuse done-recognition gate)" "bash tests/test-reuse-done-recognition.sh 2>&1 | tail -3"
 run_check "tests/run-checkpoint-worktree-bundle-tests.sh (V2 refs/loki/cp bundle sync)" "bash tests/run-checkpoint-worktree-bundle-tests.sh 2>&1 | tail -3"
 run_check "tests/test-allowed-paths-sandbox-mount.sh (V3 sandbox workspace fail-closed)" "bash tests/test-allowed-paths-sandbox-mount.sh 2>&1 | tail -3"
+run_check "tests/test-sandbox-deprecation.sh (v8.1 microVM binary-hosting deprecation; isolation retained)" "bash tests/test-sandbox-deprecation.sh 2>&1 | tail -3"
 run_check "tests/test-queue-consumer.sh (V5 redis/file consumer + flag-injection guard)" "bash tests/test-queue-consumer.sh 2>&1 | tail -3"
 run_check "tests/test-loki-why.sh (B5 failure/outcome diagnosis)" "bash tests/test-loki-why.sh 2>&1 | tail -3"
 run_check "tests/cli/test-loki-next.sh (loki next resolver)" "bash tests/cli/test-loki-next.sh 2>&1 | tail -3"
@@ -502,6 +503,34 @@ run_check "tests/cli/test-ship-review-scope.sh (ship review scope)" "bash tests/
 run_check "tests/cli/test-cli-flag-guards.sh (budget/plan-json/memory/temp-prd/flag-value guards)" "bash tests/cli/test-cli-flag-guards.sh 2>&1 | tail -3"
 run_check "tests/test-rate-limit-detection.sh (rate-limit false-positive guard)" "bash tests/test-rate-limit-detection.sh 2>&1 | tail -3"
 run_check "tests/test-config-map-fallback.sh (no-yq YAML nested-path + quote handling)" "bash tests/test-config-map-fallback.sh 2>&1 | tail -3"
+run_check "tests/test-sdk-mode.sh (v8.1 one-switch SDK resolver + bash<->TS fixture parity)" "bash tests/test-sdk-mode.sh 2>&1 | tail -3"
+run_check "tests/test-council-track-iteration.sh (convergence counter + stagnation force-stop)" "bash tests/test-council-track-iteration.sh 2>&1 | tail -3"
+run_check "tests/test-council-structured-done-signal.sh (structured claim counts as done signal -> valve arms)" "bash tests/test-council-structured-done-signal.sh 2>&1 | tail -3"
+run_check "tests/test-tier-routing.sh (Task6: complexity->model routing, dev-tier never below sonnet)" "bash tests/test-tier-routing.sh 2>&1 | tail -3"
+run_check "tests/test-auto-tune-interval.sh (Task6: council interval auto-tune by complexity)" "bash tests/test-auto-tune-interval.sh 2>&1 | tail -3"
+run_check "tests/test-self-heal-injection.sh (Task6: LAST_ERROR heal hint injected once + archived)" "bash tests/test-self-heal-injection.sh 2>&1 | tail -3"
+run_check "tests/test-review-diff-moat.sh (review diff exclusion + partial NO_OUTPUT block)" "bash tests/test-review-diff-moat.sh 2>&1 | tail -3"
+run_check "tests/test-evidence-gate-rc.sh (evidence-gate rc propagation, fail-closed)" "bash tests/test-evidence-gate-rc.sh 2>&1 | tail -3"
+run_check "tests/test-playwright-verify-as-evidence.sh (playwright pass/fail distinction)" "bash tests/test-playwright-verify-as-evidence.sh 2>&1 | tail -3"
+run_check "tests/test-enforce-mutation-integrity.sh (mutation-integrity HIGH block)" "bash tests/test-enforce-mutation-integrity.sh 2>&1 | tail -3"
+run_check "tests/test-start-bash-diversion.sh (T3 loop-flip: orchestration flags divert to bash)" "bash tests/test-start-bash-diversion.sh 2>&1 | tail -3"
+run_check "tests/test-checklist-gate-failclosed.sh (council checklist gate fail-closed on corrupt results)" "bash tests/test-checklist-gate-failclosed.sh 2>&1 | tail -3"
+run_check "tests/test-council-aggregate-votes.sh (council completion tally threshold + stdout hygiene)" "bash tests/test-council-aggregate-votes.sh 2>&1 | tail -3"
+run_check "tests/test-checklist-determine-item-status.py (item-status aggregator: inconclusive never verified)" "python3 -m pytest tests/test-checklist-determine-item-status.py -q 2>&1 | tail -3"
+run_check "tests/test-checklist-run-check-arms.py (http_check never True on error + 4 arms)" "python3 -m pytest tests/test-checklist-run-check-arms.py -q 2>&1 | tail -3"
+run_check "tests/test_checklist_main_summary.py (main() summary counting end-to-end)" "python3 -m pytest tests/test_checklist_main_summary.py -q 2>&1 | tail -3"
+run_check "tests/test-heuristic-council-affirmative.sh (heuristic test_auditor requires affirmative pass evidence)" "bash tests/test-heuristic-council-affirmative.sh 2>&1 | tail -3"
+run_check "tests/test-checkpoint-index-rebuild.sh (single-python index rebuild, byte-identical + 1 spawn)" "bash tests/test-checkpoint-index-rebuild.sh 2>&1 | tail -3"
+run_check "tests/test-evidence-boot-axis.sh (completion gate blocks when the built app does not run)" "bash tests/test-evidence-boot-axis.sh 2>&1 | tail -3"
+run_check "tests/test-evidence-secret-axis.sh (completion gate blocks a secret leak in changed files)" "bash tests/test-evidence-secret-axis.sh 2>&1 | tail -3"
+run_check "tests/test-loki-steer.sh (loki steer writes the file the loop reads; dead steering.md hint removed)" "bash tests/test-loki-steer.sh 2>&1 | tail -3"
+run_check "tests/test-funnel.sh (activation-funnel events fire once, carry the drop-off reason, honor opt-out)" "bash tests/test-funnel.sh 2>&1 | tail -3"
+run_check "tests/test-loki-why-stall.sh (loki why names the real stall reason: UNCERTAINTY_ESCALATION + convergence signal, suggests loki steer)" "bash tests/test-loki-why-stall.sh 2>&1 | tail -3"
+run_check "tests/test-spec-expand.sh (OpenAPI/GraphQL/Postman contract expands to a per-operation checklist; no ops lost to prompt truncation; non-contract untouched)" "bash tests/test-spec-expand.sh 2>&1 | tail -3"
+run_check "tests/test-spec-contract-drift.sh (contract locks one requirement per operation; mutating one response schema drifts exactly that operationId, exit 1)" "bash tests/test-spec-contract-drift.sh 2>&1 | tail -3"
+run_check "tests/test-spec-contradiction-confident.sh (a flaky single-sample spec-contradiction verdict must reproduce across N samples before it can terminal-fail a run)" "bash tests/test-spec-contradiction-confident.sh 2>&1 | tail -3"
+run_check "tests/test-spec-contradiction-classify.sh (ambiguity under a contradiction-ish grill section is NOT mislabeled a contradiction; real conflicts still are)" "bash tests/test-spec-contradiction-classify.sh 2>&1 | tail -3"
+run_check "tests/test-failure-learn-forward.sh (learn-forward: prior failure archived to append-only bounded history before clear; completion.json carries error_class+brief)" "bash tests/test-failure-learn-forward.sh 2>&1 | tail -3"
 run_check "tests/test-bench-honest-degrade.sh (L4 packaged-install bench UX)" "bash tests/test-bench-honest-degrade.sh 2>&1 | tail -3"
 run_check "tests/test-emit-json-escape.sh (C0 control-char escaping + UTF-8)" "bash tests/test-emit-json-escape.sh 2>&1 | tail -3"
 run_check "tests/test-codex-model-trusted.sh (LOKI_CODEX_MODEL verbatim, generic validated)" "bash tests/test-codex-model-trusted.sh 2>&1 | tail -3"
@@ -899,6 +928,19 @@ fi
 # 10. Pre-publish 3a: npm pack tarball includes expected files
 # ---------------------------------------------------------------------------
 run_check "npm pack tarball contents" 'npm pack --dry-run 2>&1 | grep -E "loki-ts/dist/loki.js|bin/loki|dashboard/static/index.html|web-app/dist/index.html|autonomy/provider-offer.sh|autonomy/quickstart.sh" | wc -l | grep -qE "[6-9]|[1-9][0-9]"'
+
+# 10a-v8. The Agent SDK (@anthropic-ai/claude-agent-sdk) is a DYNAMIC import in
+# dist/loki.js (the opt-in LOKI_SDK_LOOP=1 RARV loop) + a per-platform native
+# binary, so it is NOT bundled into dist and MUST be a declared dependency npm
+# can resolve at install time; otherwise npm/Docker users who set LOKI_SDK_LOOP=1
+# hit ERR_MODULE_NOT_FOUND (fail-closed, but dead-on-arrival). This check would
+# have caught the whole-arc council's packaging finding. It must stay pinned to
+# the same version loki-ts/package.json uses.
+run_check "Agent SDK is a resolvable root dependency (LOKI_SDK_LOOP packaging)" '
+  root_ver=$(python3 -c "import json; d=json.load(open(\"package.json\")); print((d.get(\"dependencies\",{}) | d.get(\"optionalDependencies\",{})).get(\"@anthropic-ai/claude-agent-sdk\",\"\"))")
+  src_ver=$(python3 -c "import json; print(json.load(open(\"loki-ts/package.json\"))[\"dependencies\"][\"@anthropic-ai/claude-agent-sdk\"])")
+  [ -n "$root_ver" ] && [ "$root_ver" = "$src_ver" ] &&
+  grep -q "claude-agent-sdk" Dockerfile'
 
 # ---------------------------------------------------------------------------
 # 10b. Phase Merge-3: web-app dist must be built with base: '/lab/'

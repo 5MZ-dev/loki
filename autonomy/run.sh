@@ -257,6 +257,17 @@ if [ -f "$_LOKI_CONFIG_MAP_LIB" ]; then
     source "$_LOKI_CONFIG_MAP_LIB"
 fi
 
+# v8.1: one-switch SDK activation. LOKI_SDK_MODE=off|judges|full (default off)
+# sets the default for the 8 per-site LOKI_SDK_* flags via a write-once resolver;
+# per-site flags still win. Sourced + resolved here, before any judge lib or the
+# main loop reads a flag. No-op (byte-identical) when the mode is unset.
+_LOKI_SDK_MODE_LIB="$SCRIPT_DIR/lib/sdk-mode.sh"
+if [ -f "$_LOKI_SDK_MODE_LIB" ]; then
+    # shellcheck source=lib/sdk-mode.sh
+    source "$_LOKI_SDK_MODE_LIB"
+    loki_sdk_resolve_mode
+fi
+
 load_config_file() {
     local config_file=""
 
@@ -718,6 +729,15 @@ if [ -f "$TELEMETRY_SCRIPT" ]; then
     source "$TELEMETRY_SCRIPT"
 fi
 
+# Activation-funnel instrumentation (see autonomy/lib/funnel.sh). Sourced here so
+# the runner can fire first_start_blocked with the real reason (e.g. no_api_key)
+# at the point the build actually cannot proceed -- the drop-off the funnel needs.
+FUNNEL_SCRIPT="$SCRIPT_DIR/lib/funnel.sh"
+if [ -f "$FUNNEL_SCRIPT" ]; then
+    # shellcheck source=lib/funnel.sh
+    source "$FUNNEL_SCRIPT" 2>/dev/null || true
+fi
+
 # Crash-reporting helpers (Phase 0: local-only, zero egress).
 # Provides loki_collection_enabled (unified opt-out), loki_crash_capture,
 # loki_crash_friction, loki_show_disclosure_once.
@@ -1151,6 +1171,46 @@ except Exception:
     return 0
 }
 
+# _loki_archive_last_error <last_error_json> <history_jsonl>
+# LEARN-FORWARD: append a prior run's LAST_ERROR record to an append-only,
+# bounded failure-history so the next run can detect a REPEATED failure signature
+# (same error_class recurring) even though the single LAST_ERROR.json is cleared
+# each run. No-op when there is no prior error. Bounded to the most recent 50
+# entries so it never grows unbounded. Best-effort; never fails the run.
+_loki_archive_last_error() {
+    local src="${1:-}"
+    local hist="${2:-}"
+    [ -n "$src" ] && [ -n "$hist" ] || return 0
+    [ -f "$src" ] || return 0
+    LOKI_AE_SRC="$src" LOKI_AE_HIST="$hist" python3 -c "
+import json, os, tempfile
+src = os.environ['LOKI_AE_SRC']
+hist = os.environ['LOKI_AE_HIST']
+try:
+    with open(src) as f:
+        rec = json.load(f)
+    if not isinstance(rec, dict):
+        raise ValueError('bad record')
+    lines = []
+    if os.path.exists(hist):
+        try:
+            with open(hist) as hf:
+                lines = [ln for ln in hf.read().splitlines() if ln.strip()]
+        except Exception:
+            lines = []
+    lines.append(json.dumps(rec, separators=(',', ':')))
+    lines = lines[-50:]
+    d = os.path.dirname(hist) or '.'
+    fd, tmp = tempfile.mkstemp(dir=d, suffix='.jsonl')
+    with os.fdopen(fd, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.replace(tmp, hist)
+except Exception:
+    pass
+" 2>/dev/null || true
+    return 0
+}
+
 # _loki_classify_iteration_error (T2.5 helper): map an iteration's signals to one
 # of the LAST_ERROR error_class values. Conservative: only returns a specific
 # class when a signal confidently supports it, else "unknown". Never fabricates
@@ -1179,6 +1239,51 @@ _loki_classify_iteration_error() {
         fi
     fi
     echo "unknown"
+    return 0
+}
+
+# _loki_build_self_heal_hint (SLICE 6c): route the PRIOR iteration's classified
+# error signature into the NEXT iteration's prompt so the loop fixes forward.
+# Reads .loki/state/LAST_ERROR.json (written by _loki_write_last_error on a
+# failed iteration), emits a concise structured heal hint naming the error_class
+# + brief on stdout, then ARCHIVES-then-CLEARS the record so the hint injects
+# exactly ONCE (reuses the existing archive-then-clear pattern; it does not
+# repeat forever). Best-effort: any failure emits nothing and never crashes the
+# build.
+#
+# Gated by the caller on LOKI_SELF_HEAL (default 0 -- opt-in, stock runs
+# unaffected). "unknown" is treated as NOT actionable (no specific class to
+# target), so an unclassified failure produces no hint.
+# Usage: _loki_build_self_heal_hint  (echoes hint or nothing)
+_loki_build_self_heal_hint() {
+    local loki_dir="${TARGET_DIR:-.}/.loki"
+    local src="$loki_dir/state/LAST_ERROR.json"
+    [ -f "$src" ] || return 0
+    local hint
+    hint="$(_LOKI_SH_SRC="$src" python3 -c "
+import json, os
+try:
+    with open(os.environ['_LOKI_SH_SRC']) as f:
+        rec = json.load(f)
+    if not isinstance(rec, dict):
+        raise SystemExit
+    ec = str(rec.get('error_class', '') or '').strip()
+    if ec in ('', 'unknown'):
+        raise SystemExit
+    brief = str(rec.get('brief', '') or '').strip()
+    it = rec.get('iteration', '?')
+    print('SELF_HEAL_HINT: the previous iteration (#%s) failed with error_class=%s. %s Address this specific failure FIRST before any new work.' % (it, ec, brief))
+except SystemExit:
+    pass
+except Exception:
+    pass
+" 2>/dev/null || true)"
+    [ -n "$hint" ] || return 0
+    # Archive-then-clear so it injects once (LEARN-FORWARD: the lesson still
+    # lands in failure-history.jsonl before the single record is removed).
+    _loki_archive_last_error "$src" "$loki_dir/state/failure-history.jsonl" 2>/dev/null || true
+    rm -f "$src" 2>/dev/null || true
+    printf '%s' "$hint"
     return 0
 }
 
@@ -2379,12 +2484,17 @@ validate_api_keys() {
             log_error "Log in once, then retry:"
             log_error "    claude login"
             log_error "(or set ANTHROPIC_API_KEY, or LOKI_SKIP_AUTH_PREFLIGHT=1 to bypass this check)"
+            # Funnel: the highest-value drop-off signal -- a first start that could
+            # not proceed because there is no usable auth. This is almost certainly
+            # a large share of the "installed but never built" 95%.
+            declare -f _loki_funnel_start_blocked >/dev/null 2>&1 && _loki_funnel_start_blocked "no_api_key" 2>/dev/null || true
             return 1
         elif [[ "$_login_state" == "expired" ]]; then
             log_error "Your Claude Code login has expired -- the build would stall instead of running."
             log_error "Fix it in one step, then retry:"
             log_error "    claude login"
             log_error "(or set ANTHROPIC_API_KEY, or LOKI_SKIP_AUTH_PREFLIGHT=1 to bypass this check)"
+            declare -f _loki_funnel_start_blocked >/dev/null 2>&1 && _loki_funnel_start_blocked "expired_login" 2>/dev/null || true
             return 1
         fi
         # "loggedin" or "unknown" -> proceed (fail open on uncertainty).
@@ -2617,11 +2727,18 @@ detect_complexity() {
 #===============================================================================
 # Dynamic Tier Selection (RARV-aware model routing)
 #===============================================================================
-# Maps RARV cycle phases to optimal model tiers:
-#   - Reason phase  -> planning tier (opus/xhigh/high)
-#   - Act phase     -> development tier (sonnet/high/medium)
-#   - Reflect phase -> development tier (sonnet/high/medium)
-#   - Verify phase  -> fast tier (haiku/low/low)
+# Maps RARV cycle phases to model tiers. IMPORTANT (post-v7.104.0): this rotation
+# is OFF by default -- CURRENT_TIER is pinned once from LOKI_SESSION_MODEL and held
+# constant every iteration; get_rarv_tier() only fires under
+# LOKI_LEGACY_TIER_SWITCHING=true (see the pin logic near run.sh:17150). And even
+# when it does fire, planning/development/fast ALL resolve to the SAME model on
+# stock config (CLAUDE_DEFAULT_*=sonnet), so the rotation changes only the
+# --effort flag, not the model. The tier -> effort map (loki_effort_for_tier,
+# autonomy/lib/claude-flags.sh):
+#   - Reason phase  -> planning tier    (effort xhigh)
+#   - Act phase     -> development tier (effort high)
+#   - Reflect phase -> development tier (effort high)
+#   - Verify phase  -> fast tier        (effort medium)
 
 # Global tier for current iteration (set by get_rarv_tier)
 CURRENT_TIER="development"
@@ -3562,14 +3679,32 @@ except Exception:
     _LOKI_CS_ASSUMPTIONS_TOTAL="$assumptions_total" \
     _LOKI_CS_ASSUMPTIONS_HIGH="$assumptions_high" \
     _LOKI_CS_OUT_FILE="$loki_dir/state/completion.json" \
+    _LOKI_CS_LAST_ERROR="$loki_dir/state/LAST_ERROR.json" \
     python3 -c "
 import json, os, tempfile
 out = os.environ['_LOKI_CS_OUT_FILE']
 def i(v):
     try: return int(v)
     except (TypeError, ValueError): return 0
+# Carry the CLASSIFIED failure reason (error_class + brief) into the machine-
+# readable completion record, from the side-record loki wrote before this summary
+# (.loki/state/LAST_ERROR.json). Without it a terminal outcome like
+# 'inconclusive_spec_contradiction' is only a label with no cause a downstream
+# (operator, next run, bench) can act on. None on a clean run.
+_err_class = None
+_err_brief = None
+try:
+    with open(os.environ.get('_LOKI_CS_LAST_ERROR', '')) as _ef:
+        _er = json.load(_ef)
+    if isinstance(_er, dict):
+        _err_class = _er.get('error_class')
+        _err_brief = _er.get('brief')
+except Exception:
+    pass
 rec = {
     'outcome': os.environ.get('_LOKI_CS_OUTCOME', ''),
+    'error_class': _err_class,
+    'error_brief': _err_brief,
     'branch': os.environ.get('_LOKI_CS_BRANCH', ''),
     'start_sha': os.environ.get('_LOKI_CS_START_SHA', ''),
     'head_sha': os.environ.get('_LOKI_CS_HEAD_SHA', ''),
@@ -7264,118 +7399,18 @@ setup_agent_branch() {
     echo "$branch_name"
 }
 
-_commit_scan_secret_file() {
-    # Two-tier secret matcher. Returns 0 if a high-confidence secret is found in
-    # the file, 1 otherwise. Patterns copied verbatim from the shipped scanner
-    # (autonomy/verify.sh verify_secret_scan_file) so the commit-time gate matches
-    # the verification gate's behavior. Top-level (not nested) so tests can
-    # override it for the mutation/non-vacuity proof.
-    local file="${1:-}"
-    [ -n "$file" ] && [ -f "$file" ] || return 1
-
-    # TIER 1: specific formats. No deny filter -- a format match is a finding.
-    local tier1=(
-        'AKIA[0-9A-Z]{16}'                          # AWS access key id
-        'ASIA[0-9A-Z]{16}'                          # AWS temporary (STS) key id
-        '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'     # PEM private key block
-        'gh[pousr]_[A-Za-z0-9]{36,}'                # GitHub token (ghp_/gho_/...)
-        'github_pat_[A-Za-z0-9_]{60,}'              # GitHub fine-grained PAT
-        'xox[baprs]-[A-Za-z0-9-]{10,}'              # Slack token (xoxb-/xoxp-/...)
-        'sk-[A-Za-z0-9]{20,}'                       # OpenAI-style secret key
-        'AIza[0-9A-Za-z_-]{35}'                     # Google API key
-        'glpat-[A-Za-z0-9_-]{20,}'                  # GitLab personal access token
-    )
-    local p
-    for p in "${tier1[@]}"; do
-        # -e terminates option parsing so a pattern beginning with '-' (the PEM
-        # block) is not mistaken for a flag.
-        if LC_ALL=C grep -Eq -e "$p" "$file" 2>/dev/null; then
-            return 0
-        fi
-    done
-
-    # Deny filter for TIER 2: a matched line is IGNORED if it is plainly a
-    # placeholder or an environment-variable reference rather than a literal.
-    local deny='(\$\{|\$[A-Za-z_]|process\.env|os\.(environ|getenv)|%[A-Za-z_]+%|your[-_]|redacted|changeme|change[-_]me|placeholder|example|dummy|sample|fake|<[^>]*>|x{4,}|\*{4,})'
-
-    # TIER 2: generic assignments + bearer tokens + connection-string creds.
-    local tier2='(api[_-]?key|secret|token|password|passwd|access[_-]?key|client[_-]?secret|auth)[A-Za-z0-9_]*[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_/+.=-]{16,}'
-    local bearer='[Bb]earer[[:space:]]+[A-Za-z0-9_.\-]{20,}'
-    # URI-embedded credentials: scheme://user:password@host. The #1 leak vector
-    # in 12-factor apps (DATABASE_URL=postgres://u:pass@h, mongodb+srv://, redis://).
-    # Runs through the deny filter below, so ${VAR}-ref URIs are correctly ignored.
-    # Username segment is optional (*) so the password-only form redis://:pass@host
-    # (Redis < 6 / Heroku Redis / Redis Cloud emit exactly this) is caught too.
-    local uricred='[a-z][a-z0-9+.\-]*://[^/[:space:]:@]*:[^/[:space:]:@]+@'
-
-    local surviving
-    surviving="$(LC_ALL=C grep -EiI "$tier2|$bearer|$uricred" "$file" 2>/dev/null \
-        | LC_ALL=C grep -Eiv "$deny" 2>/dev/null)"
-    if [ -n "$surviving" ]; then
-        return 0
-    fi
-    return 1
-}
-
-_commit_path_looks_secret() {
-    # Filename/path heuristic. Returns 0 if the path looks like a credential or
-    # secret file ANYWHERE in the tree (basename OR any directory component),
-    # 1 otherwise. This is the PRIMARY commit-time guard: it catches likely-secret
-    # files regardless of where they sit and regardless of how weak the value
-    # inside looks, closing the nested-path gap that a top-level glob (':!credentials*')
-    # and a content-pattern scan both miss (e.g. secrets/credentials.json holding
-    # {"key":"sk-secret"}). The content scan (_commit_scan_secret_file) remains the
-    # complementary layer 2 for strong secrets hiding in non-obvious filenames.
-    #
-    # Safe-default bias: this runs only for the session-end AUTO-commit. A false
-    # positive merely leaves the file uncommitted for the user to commit by hand,
-    # which is acceptable and honest. So we err toward caution.
-    #
-    # Top-level (not nested) so tests can override it for the non-vacuity proof.
-    local p="${1:-}"
-    [ -n "$p" ] || return 1
-    # Case-insensitive match: lower the full path AND the basename, test both.
-    local lower base
-    lower="$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')"
-    base="${lower##*/}"
-    local cand
-    for cand in "$lower" "$base"; do
-        case "$cand" in
-            # dotenv files (basename or any path component ending in them)
-            .env|.env.*|*/.env|*/.env.*|*.env) return 0 ;;
-            # credential(s) anywhere (basename or any segment): secrets/credentials.json,
-            # aws-credentials, my-credential.txt, .git-credentials
-            *credential*) return 0 ;;
-            # a "secret"/"secrets" segment anywhere: secrets/anything, config/secret.json
-            *secret*) return 0 ;;
-            # private-key / keystore / cert material (extension-anchored so we do
-            # NOT match innocuous names like config.js or monkey.js)
-            *.pem|*.key|*.p12|*.keystore|*.pfx|*.jks|*.ppk) return 0 ;;
-            id_rsa|id_rsa.*|*/id_rsa|*/id_rsa.*) return 0 ;;
-            id_ed25519*|*/id_ed25519*) return 0 ;;
-            # token files: extension (*.token) OR "token" as a whole word/segment
-            # (delimited by /, -, _, or .). Deliberately NOT a bare *token*: that
-            # would flag ubiquitous innocuous frontend/parser names (tokenizer.js,
-            # tokens.css, design-tokens.json), and since the scan aborts the WHOLE
-            # session auto-commit on any single offender, one such file would block
-            # committing all of the user's work. Segment-style still catches real
-            # token files: api.token, auth_token, id-token, github.token, oauth-token.json.
-            *.token) return 0 ;;
-            token|token.*|token-*|token_*) return 0 ;;
-            *-token|*_token|*.token.*) return 0 ;;
-            *-token.*|*_token.*|*/token|*/token.*) return 0 ;;
-            *-token-*|*_token_*|*-token_*|*_token-*) return 0 ;;
-            # package/registry/cloud credential configs
-            .npmrc|*/.npmrc|.pypirc|*/.pypirc|.netrc|*/.netrc) return 0 ;;
-            *.kubeconfig|kubeconfig|*/kubeconfig) return 0 ;;
-            .dockercfg|*/.dockercfg|.docker/config.json|*/.docker/config.json) return 0 ;;
-            # service-account / gcp key json
-            service-account*.json|*/service-account*.json|*serviceaccount*) return 0 ;;
-            gcp-key*.json|*/gcp-key*.json) return 0 ;;
-        esac
-    done
-    return 1
-}
+# RUN-25 iter 21 (Wave D #2): the two secret matchers now live in one sourceable
+# lib so the commit gate (here) and the completion evidence gate (completion-
+# council.sh) share a single implementation. Sourced with a guard so a re-source
+# is a no-op. Falls back to inert stubs only if the lib is somehow missing (the
+# commit-time deny path then simply never flags -- same as pre-lib on a broken
+# install), but the file ships in the package so this is the normal path.
+if [ -f "$SCRIPT_DIR/lib/secret-scan.sh" ]; then
+    # shellcheck source=lib/secret-scan.sh
+    source "$SCRIPT_DIR/lib/secret-scan.sh"
+fi
+if ! type _commit_scan_secret_file >/dev/null 2>&1; then _commit_scan_secret_file() { return 1; }; fi
+if ! type _commit_path_looks_secret >/dev/null 2>&1; then _commit_path_looks_secret() { return 1; }; fi
 
 commit_session_changes() {
     # Squash the session's work into one honest session-end commit on the agent
@@ -11083,6 +11118,50 @@ _dispatch_reviewer() {
             _cr_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
             _cr_schema="${_cr_root}/loki-ts/data/code-review-schema.json"
             _cr_remat="${_cr_here}/lib/cr-rematerialize.py"
+            # v8 RAW-SDK REVIEWER PATH (opt-in LOKI_SDK_CODE_REVIEW=1). Run the
+            # reviewer via the pure-HTTPS @anthropic-ai/sdk bridge (no claude
+            # binary) and re-materialize the SAME legacy VERDICT/FINDINGS text
+            # through cr-rematerialize.py, so every downstream consumer stays
+            # byte-identical. Runs BEFORE the claude --json-schema block so the
+            # no-binary deploy win holds. Fail-closed: on ANY miss (flag off, no
+            # key, bun/entrypoint absent, non-zero, empty, or rematerialize
+            # reject) fall through to the claude paths below -- never a PASS on a
+            # miss (rematerialize is itself fail-closed + forces FAIL on
+            # Critical/High). Same schema the claude --json-schema path uses, so
+            # verdict parity holds by construction.
+            if [ "${LOKI_SDK_CODE_REVIEW:-0}" = "1" ] \
+               && [ -f "$_cr_schema" ] && [ -f "$_cr_remat" ]; then
+                local _crs_loki _crs_pf _crs_out _crs_rc
+                _crs_loki="${_cr_root}/bin/loki"
+                if [ -x "$_crs_loki" ] && command -v bun >/dev/null 2>&1; then
+                    _crs_pf="$(mktemp 2>/dev/null)" || _crs_pf=""
+                    if [ -n "$_crs_pf" ]; then
+                        printf '%s' "$prompt_text" > "$_crs_pf"
+                        _crs_rc=0
+                        # OS-level ceiling around the bun subprocess (same
+                        # rationale as done-recognition/council-v2): --timeout-ms
+                        # only bounds the HTTP call; a bun cold-start could hang
+                        # the substitution. Degrade to no-cap only if neither
+                        # timeout binary exists.
+                        local _crs_to_s="${LOKI_SDK_REVIEW_TIMEOUT:-180}"
+                        local _crs_wrap
+                        if command -v timeout >/dev/null 2>&1; then _crs_wrap="timeout $(( _crs_to_s + 15 ))"
+                        elif command -v gtimeout >/dev/null 2>&1; then _crs_wrap="gtimeout $(( _crs_to_s + 15 ))"
+                        else _crs_wrap=""; fi
+                        _crs_out="$($_crs_wrap "$_crs_loki" internal sdk-judge \
+                            --prompt-file "$_crs_pf" --schema-file "$_cr_schema" \
+                            --model "${LOKI_SDK_REVIEW_MODEL:-claude-sonnet-5}" --effort high \
+                            --timeout-ms "$(( _crs_to_s * 1000 ))" 2>/dev/null)" || _crs_rc=$?
+                        rm -f "$_crs_pf" 2>/dev/null || true
+                        if [ "$_crs_rc" -eq 0 ] && [ -n "$_crs_out" ] \
+                           && _LOKI_CR_JSON="$_crs_out" _LOKI_CR_OUT="$review_output" \
+                              python3 "$_cr_remat"; then
+                            return 0
+                        fi
+                    fi
+                fi
+                # fall through to the claude paths below (fail-closed)
+            fi
             if [ "${LOKI_REVIEW_JSON_SCHEMA:-on}" != "off" ] \
                && [ -f "$_cr_schema" ] && [ -f "$_cr_remat" ] \
                && type loki_claude_flag_supported >/dev/null 2>&1 \
@@ -12343,22 +12422,41 @@ CPEOF
             rm -rf "$old_cp" 2>/dev/null || true
         done
         # Rebuild index atomically from remaining checkpoints (sorted by epoch).
-        # BUG-ST-012: sort on the checkpoint dir BASENAME, not the full path.
-        # Checkpoint ids are cp-<iter>-<epoch> so basename field 3 is the epoch,
-        # but a full path like .../loki-mode/.loki/.../cp-N-EPOCH/metadata.json has
-        # extra hyphens (e.g. the loki-mode cwd) that shift the epoch out of field 3.
-        # Prefix each path with a basename-derived key, sort on it, then strip it.
+        # RUN-25 iter 18 (Wave C #5): ONE python3 process reads ALL surviving
+        # metadata.json files, sorts by the checkpoint-dir-basename epoch, and
+        # writes the whole index -- instead of a shell for-loop that spawned one
+        # python3 -c PER checkpoint (up to the 50 retention cap = ~50 interpreter
+        # cold-starts, ~30-50ms each). Same sort key (BUG-ST-012: the epoch is the
+        # LAST hyphen-separated field of the dir basename cp-<iter>-<epoch>, robust
+        # to extra hyphens in the cwd path) and same per-record JSON shape, so the
+        # index is byte-identical to the old loop's output. Only fires on a prune,
+        # not every iteration.
         local tmp_index="${index_file}.tmp.$$"
-        for remaining in $(find "$checkpoint_dir" -maxdepth 2 -name "metadata.json" -path "*/cp-*/*" 2>/dev/null \
-            | while read -r mp; do printf '%s\t%s\n' "$(basename "$(dirname "$mp")")" "$mp"; done \
-            | sort -t'-' -k3 -n | cut -f2-); do
-            [ -f "$remaining" ] || continue
-            _CP_META="$remaining" python3 -c "
-import json,os
-m=json.load(open(os.environ['_CP_META']))
-print(json.dumps({'id':m['id'],'ts':m['timestamp'],'iter':m['iteration'],'task':m.get('task_description',''),'sha':m['git_sha']}))
-" >> "$tmp_index" 2>/dev/null || true
-        done
+        _CP_DIR="$checkpoint_dir" python3 -c "
+import json, os, glob
+cp_dir = os.environ['_CP_DIR']
+recs = []
+for mp in glob.glob(os.path.join(cp_dir, '*', 'metadata.json')):
+    base = os.path.basename(os.path.dirname(mp))
+    if not base.startswith('cp-'):
+        continue
+    # epoch = last hyphen-separated field of the dir basename (cp-<iter>-<epoch>).
+    try:
+        epoch = int(base.rsplit('-', 1)[-1])
+    except ValueError:
+        epoch = 0
+    try:
+        m = json.load(open(mp))
+    except Exception:
+        continue
+    recs.append((epoch, {
+        'id': m['id'], 'ts': m['timestamp'], 'iter': m['iteration'],
+        'task': m.get('task_description', ''), 'sha': m['git_sha'],
+    }))
+recs.sort(key=lambda r: r[0])
+for _epoch, rec in recs:
+    print(json.dumps(rec))
+" > "$tmp_index" 2>/dev/null || true
         mv -f "$tmp_index" "$index_file" 2>/dev/null || true
     fi
 
@@ -15086,6 +15184,18 @@ if d.get('blocked'):
         gate_failure_context="${gate_failure_context}FIX THESE ISSUES BEFORE PROCEEDING WITH NEW WORK."
     fi
 
+    # SLICE 6c self-heal: route the prior iteration's classified error signature
+    # into this iteration's prompt so the loop fixes forward. Opt-in via
+    # LOKI_SELF_HEAL (default 0 -- stock runs are unaffected). Consumes (archives
+    # then clears) LAST_ERROR.json so the hint injects exactly once. A separate
+    # dynamic var (NOT part of gate_failure_context) so it surfaces even when no
+    # gate wrote gate-failures.txt (a provider_empty_output / rate_limited /
+    # auth_error iteration failure leaves LAST_ERROR but no gate token).
+    local self_heal_context=""
+    if [ "${LOKI_SELF_HEAL:-0}" = "1" ]; then
+        self_heal_context="$(_loki_build_self_heal_hint)"
+    fi
+
     # P1-3: surface specific semantic test-authenticity findings (which fake test,
     # which line) when the opt-in gate (LOKI_GATE_SEMANTIC_TESTS) wrote them, so a
     # block converges: the agent gets the exact files/lines to fix rather than a
@@ -15496,6 +15606,7 @@ except Exception:
     fi
     [ -n "$human_directive" ] && printf '%s\n' "$human_directive"
     [ -n "$gate_failure_context" ] && printf '%s\n' "$gate_failure_context"
+    [ -n "$self_heal_context" ] && printf '%s\n' "$self_heal_context"
     [ -n "$assumption_context" ] && printf '%s\n' "$assumption_context"
     [ -n "$queue_tasks" ] && printf '%s\n' "$queue_tasks"
     [ -n "$bmad_context" ] && printf '%s\n' "$bmad_context"
@@ -16529,11 +16640,40 @@ run_autonomous() {
         case "$prd_path" in
             *.loki/generated-prd.md|*.loki/generated-prd.json) ;;
             *)
+                # Contract ingest (RUN-25 iter 24): if the source is an OpenAPI /
+                # GraphQL / Postman contract, expand it into a per-operation
+                # checklist at .loki/generated-prd.md so every operation becomes a
+                # build requirement, instead of copying the raw contract verbatim
+                # and truncating it to the first 4000 prompt bytes. Only rewrites
+                # the input; on a non-contract file it echoes "" and we fall
+                # through to the normal persist path unchanged.
+                if [ -f "$prd_path" ]; then
+                    # shellcheck disable=SC1090,SC1091
+                    [ -f "${SCRIPT_DIR}/lib/spec-expand.sh" ] && source "${SCRIPT_DIR}/lib/spec-expand.sh" 2>/dev/null || true
+                    if declare -f spec_maybe_expand_contract >/dev/null 2>&1; then
+                        local _expanded_tmp
+                        # Default (temp) mode: the expander returns a TEMP checklist
+                        # path; we repoint prd_path at it so the persist_user_prd
+                        # call below copies it into .loki/generated-prd.md AND writes
+                        # the source:"user" signature (so a later no-file resume
+                        # reuses it exactly like a user PRD, not the update path).
+                        _expanded_tmp=$(spec_maybe_expand_contract "$prd_path")
+                        if [ -n "$_expanded_tmp" ] && [ -f "$_expanded_tmp" ]; then
+                            log_info "Expanded API contract ($prd_path) into a per-operation build checklist"
+                            prd_path="$_expanded_tmp"
+                        fi
+                    fi
+                fi
                 if [ -f "$prd_path" ]; then
                     local _persisted_prd
                     _persisted_prd=$(persist_user_prd "$prd_path")
                     if [ -n "$_persisted_prd" ]; then
                         log_info "Persisted your PRD ($prd_path) to $_persisted_prd; later runs without a file will reuse it as-is"
+                        # If prd_path was a spec-expand temp checklist, it is now
+                        # copied into the canonical slot -- drop the temp file.
+                        case "$prd_path" in
+                            *"/loki-spec-expand."*.md) rm -f "$prd_path" 2>/dev/null || true ;;
+                        esac
                         prd_path="$_persisted_prd"
                         GENERATED_PRD_ACTION="user_owned"
                         export GENERATED_PRD_ACTION
@@ -16880,7 +17020,16 @@ except Exception:
         #       specific count, NOT the broader high-unresolved which includes
         #       auto-ackable non-contradictions).
         # Opt-out: LOKI_SPEC_CONTRADICTION_FASTFAIL=0.
-        if [ "${LOKI_SPEC_CONTRADICTION_FASTFAIL:-1}" = "1" ] \
+        # NEVER-FAIL-A-STAGE default (founder policy): a spec-contradiction is now
+        # NON-FATAL by default -- it is recorded as a high-severity finding and the
+        # build PROCEEDS (the completion gate still refuses a "green" done while an
+        # unresolved contradiction stands, and it is surfaced in proof-of-done, so
+        # this never fakes success; it only stops a false-positive from terminating
+        # a valid build before iteration 1). The grill classifier is an LLM and
+        # over-fires; combined with the no-retry terminal that produced valid
+        # specs killed at 0 iterations. Opt INTO the old hard terminal-fail with
+        # LOKI_SPEC_CONTRADICTION_FASTFAIL=1 (default is now 0).
+        if [ "${LOKI_SPEC_CONTRADICTION_FASTFAIL:-0}" = "1" ] \
            && [ ! -t 0 ] \
            && [ "${LOKI_ASSUMPTIONS_REQUIRE_CONFIRM:-0}" != "1" ] \
            && type spec_ledger_contradiction_unresolved_count &>/dev/null; then
@@ -16888,20 +17037,40 @@ except Exception:
             _sc_n="$(printf '%s' "$_sc_out" | head -1)"
             case "$_sc_n" in ''|*[!0-9]*) _sc_n=0 ;; esac
             if [ "$_sc_n" -ge 1 ]; then
-                # Option C: name the contradicting clauses so `loki why` is actionable.
-                local _sc_titles
-                _sc_titles="$(printf '%s' "$_sc_out" | tail -n +2 | sed 's/^/  - /' | head -5)"
-                log_error "Spec has ${_sc_n} unresolved internal contradiction(s); an autonomous run cannot resolve them (only a human can). Failing fast instead of grinding to max-iterations."
-                [ -n "$_sc_titles" ] && printf '%s\n' "$_sc_titles" >&2
-                if type _loki_write_last_error &>/dev/null; then
-                    _loki_write_last_error 0 "spec_contradiction" \
-                        "Spec is internally inconsistent (${_sc_n} unresolved contradiction(s)); resolve the conflicting requirements, then re-run."
+                # CONFIDENCE GATE (never fail a stage on a flaky verdict): the
+                # contradiction count comes from a SINGLE Devil's-Advocate grill
+                # sample, and an LLM judge is non-deterministic -- the same spec is
+                # judged contradictory only some fraction of runs (~1/3 measured).
+                # exit 20 is a NO-RETRY terminal whose contract asserts "re-running
+                # fails the same way", which is false for a lone LLM sample. So
+                # before terminal-failing, require the contradiction to reproduce
+                # across LOKI_SPEC_CONTRADICTION_MIN_SAMPLES independent samples
+                # (default 2). If it does NOT reproduce, it was flaky: do NOT
+                # exit 20 -- fall through into the loop, where the existing
+                # resolve-with-default recovery (spec_ledger_acknowledge_all)
+                # handles it. Set LOKI_SPEC_CONTRADICTION_MIN_SAMPLES=1 to restore
+                # the old single-sample terminal behavior.
+                if type spec_contradiction_confident &>/dev/null \
+                   && ! spec_contradiction_confident "$prd_path"; then
+                    log_warn "Spec contradiction did not reproduce across ${LOKI_SPEC_CONTRADICTION_MIN_SAMPLES:-2} independent grill samples; treating the single-sample verdict as flaky and proceeding (resolve-with-default handles any residual). Not failing the run."
+                else
+                    # Confirmed across samples (or confidence gate unavailable):
+                    # this is a real contradiction -> fast-fail honestly.
+                    # Option C: name the contradicting clauses so `loki why` is actionable.
+                    local _sc_titles
+                    _sc_titles="$(printf '%s' "$_sc_out" | tail -n +2 | sed 's/^/  - /' | head -5)"
+                    log_error "Spec has ${_sc_n} unresolved internal contradiction(s) (confirmed across samples); an autonomous run cannot resolve them (only a human can). Failing fast instead of grinding to max-iterations."
+                    [ -n "$_sc_titles" ] && printf '%s\n' "$_sc_titles" >&2
+                    if type _loki_write_last_error &>/dev/null; then
+                        _loki_write_last_error 0 "spec_contradiction" \
+                            "Spec is internally inconsistent (${_sc_n} unresolved contradiction(s)); resolve the conflicting requirements, then re-run."
+                    fi
+                    save_state "$retry" "inconclusive_spec_contradiction" 0
+                    if type emit_completion_summary &>/dev/null; then
+                        emit_completion_summary inconclusive_spec_contradiction 2>/dev/null || true
+                    fi
+                    return 20
                 fi
-                save_state "$retry" "inconclusive_spec_contradiction" 0
-                if type emit_completion_summary &>/dev/null; then
-                    emit_completion_summary inconclusive_spec_contradiction 2>/dev/null || true
-                fi
-                return 20
             fi
         fi
     fi
@@ -18752,6 +18921,21 @@ else:
                 log_warn "Completion claim rejected: invariant gate found CRITICAL/HIGH invariant/property violation(s)."
                 log_warn "  Details under .loki/quality/invariant-findings.txt ; opt-in blocking -- disable with LOKI_GATE_INVARIANTS_BLOCK=false"
                 # Fall through; keep iterating until the invariant violations are fixed.
+            # OPT-IN test_coverage completion block (LOKI_GATE_TEST_COVERAGE_BLOCK,
+            # default OFF; accepts "true" or "1"). By DEFAULT a failing suite is
+            # advisory at completion (the council evidence gate is the backstop);
+            # this opt-in ALSO refuses the completion claim at the loop layer when
+            # this iteration's test-results.json shows a real failing suite
+            # (pass:false), so a red suite cannot be declared complete even if a
+            # heuristic council with no evidence gate is in play. Mirrors the Bun
+            # route's LOKI_GATE_TEST_COVERAGE_BLOCK arm (loki-ts/src/runner/
+            # autonomous.ts completionRefusalReason) for bash<->Bun parity. Only a
+            # concrete pass:false blocks; inconclusive/not_run/absent never deadlock
+            # a clean run.
+            elif [ "$_completion_claimed" = 1 ] && { [ "${LOKI_GATE_TEST_COVERAGE_BLOCK:-false}" = "true" ] || [ "${LOKI_GATE_TEST_COVERAGE_BLOCK:-false}" = "1" ]; } && grep -q '"pass"[[:space:]]*:[[:space:]]*false' "${TARGET_DIR:-.}/.loki/quality/test-results.json" 2>/dev/null; then
+                log_warn "Completion claim rejected: test suite is RED (test-results.json pass:false)."
+                log_warn "  opt-in blocking -- disable with LOKI_GATE_TEST_COVERAGE_BLOCK=false"
+                # Fall through; keep iterating until the tests pass.
             elif [ "$_completion_claimed" = 1 ]; then
                 echo ""
                 if [ -n "$COMPLETION_PROMISE" ]; then
@@ -20084,6 +20268,16 @@ main() {
     # failed run it must not surface next to THIS run's outcome (a stale error
     # shown beside a fresh success would be a fake-green-adjacent lie). Mirrors
     # the RATE_LIMITED signal clear. Best-effort; never blocks the run.
+    #
+    # LEARN-FORWARD: before deleting, ARCHIVE the prior failure to an append-only
+    # history (.loki/state/failure-history.jsonl) so the lesson survives the
+    # clear. Deleting the single record made every failure invisible to the next
+    # run (the founder's "the lesson learnt must not affect the next run" cuts
+    # both ways: don't SHOW a stale error as current, but DO remember it happened
+    # so a repeated failure signature can be surfaced at preflight). Append-only,
+    # bounded, best-effort; never blocks the run.
+    _loki_archive_last_error "${TARGET_DIR:-.}/.loki/state/LAST_ERROR.json" \
+        "${TARGET_DIR:-.}/.loki/state/failure-history.jsonl" 2>/dev/null || true
     rm -f "${TARGET_DIR:-.}/.loki/state/LAST_ERROR.json" 2>/dev/null || true
 
     if [ "$PARALLEL_MODE" = "true" ]; then
@@ -20161,6 +20355,12 @@ main() {
         "result=$result" \
         "provider=${PROVIDER_NAME:-claude}" \
         "iterations=$ITERATION_COUNT"
+
+    # Funnel: the first build to reach a terminal COMPLETE (exit 0) is the
+    # activation moment -- the user got real value. Fires once per machine.
+    if [ "${result:-1}" = "0" ]; then
+        declare -f _loki_funnel_build_complete >/dev/null 2>&1 && _loki_funnel_build_complete "${ITERATION_COUNT:-0}" 2>/dev/null || true
+    fi
 
     # Anonymous usage telemetry
     local session_duration=$(($(date +%s) - ${SESSION_START_EPOCH:-$(date +%s)}))

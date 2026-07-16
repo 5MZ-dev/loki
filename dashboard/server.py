@@ -3059,7 +3059,8 @@ async def get_session_model():
     default = _normalize_session_pin(os.environ.get("LOKI_SESSION_MODEL")) or "sonnet"
     # Resolve on the route the runner will actually take: override-path clamp when
     # an override file is present, session-pin tier route otherwise. This closes
-    # the task-568 stock-path gap (a "sonnet" pin dispatches opus).
+    # the task-568 stock-path gap (a "sonnet" pin dispatches sonnet post-v7.104.0;
+    # the gap it originally fixed was the pre-flip opus default).
     if override is not None:
         effective = _clamp_to_max_tier(override)
     else:
@@ -9942,7 +9943,10 @@ def get_prompt_versions():
     if not _read_limiter.check("prompt_versions"):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
     try:
-        return _get_prompt_optimizer().get_current_version()
+        result = _get_prompt_optimizer().get_current_version()
+        result["experimental"] = True
+        result["note"] = "heuristic-only: returns content-hash version tracking, not an applied LLM optimization"
+        return result
     except Exception as exc:
         logger.error("Prompt version read error: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to read prompt versions")
@@ -9956,7 +9960,10 @@ def optimize_prompts(sessions: int = 10, dry_run: bool = True):
     if not _control_limiter.check("prompt_optimize"):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
     try:
-        return _get_prompt_optimizer().optimize(sessions=sessions, dry_run=dry_run)
+        result = _get_prompt_optimizer().optimize(sessions=sessions, dry_run=dry_run)
+        result["experimental"] = True
+        result["note"] = "heuristic-only: returns content-hash version tracking, not an applied LLM optimization"
+        return result
     except Exception as exc:
         logger.error("Prompt optimization error: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to run prompt optimization")
